@@ -30,7 +30,7 @@ def _bytes(p):
 
 
 # ---- per-repo configuration -------------------------------------------------
-ERROR_EXIT = (0, 2)   # exit codes allowed when a target cannot be parsed (scanner-specific)
+ERROR_EXIT = (1, 2)   # exit codes allowed when a target cannot be parsed (scanner-specific)
 MOD, TOOL = "homebrew_audit", "homebrew-audit"
 MAL = [os.path.join(HERE, "canaries", "pipe-to-shell.rb")]     # CRITICAL pipe_to_shell
 BENIGN = [os.path.join(HERE, "benign", sorted(os.listdir(os.path.join(HERE, "benign")))[0])]
