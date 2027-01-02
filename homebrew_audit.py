@@ -39,7 +39,49 @@ import tarfile
 import urllib.parse
 import urllib.request
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 UA = {"User-Agent": "homebrew-audit/%s (github.com/eltociear/homebrew-audit)" % __version__}
 MAX_READ = 600000   # bytes per formula / cask actually scanned
 
@@ -299,7 +341,7 @@ CRED_TERM = re.compile(
     r"\$\{?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY)[A-Z0-9_]*\b",
     re.I,
 )
-SEND = re.compile(
+SEND = _rx(
     r"curl\b[^\n]*(?:[\s\"']-d\b|--data|[\s\"']-F\b|--form|[\s\"']-T\b|--upload-file|-X[\"',\s]*POST)|"
     r"Net::HTTP(?:::Post|\.post|\.post_form)|\bpost_form\b|\bnc\s+-|/dev/tcp/",
 )
@@ -344,7 +386,7 @@ def classify(lines):
     return ctx
 
 
-_COMPILED = [(sev, pg, [re.compile(r, re.I) for r in pg["regexes"]])
+_COMPILED = [(sev, pg, [_rx(r, re.I) for r in pg["regexes"]])
              for sev, groups in PATTERNS.items() for pg in groups]
 
 
@@ -363,6 +405,7 @@ def _by_id(pid):
 
 
 def scan(content):
+    content = _unpad(content)
     lines = content.split("\n")
     ctxs = classify(lines)
     findings, info, seen = [], [], set()
@@ -408,9 +451,9 @@ def scan(content):
             add(sev, pg, i + 1, CRED_TERM.search(line).group(0), line, ctxs[i])
 
     # checksum posture (file-level, anchored to the url line)
-    has_sha = re.search(r"^\s*(?:sha256|sha1|md5)\s+(?!cellar:|:no_check)\S", content, re.M)
-    no_check = re.search(r"^\s*sha256\s+:no_check", content, re.M)
-    is_cask = re.search(r"^\s*cask\s+[\"']", content, re.M) is not None
+    has_sha = re.search(r"^[ \t]*(?:sha256|sha1|md5)\s+(?!cellar:|:no_check)\S", content, re.M)
+    no_check = re.search(r"^[ \t]*sha256\s+:no_check", content, re.M)
+    is_cask = re.search(r"^[ \t]*cask\s+[\"']", content, re.M) is not None
     for i, line in enumerate(lines):
         m = URL_LINE.match(line)
         if not m or ctxs[i] in ("test", "livecheck"):
@@ -452,7 +495,7 @@ def _fetch(url, binary=False):
         headers["Authorization"] = "Bearer " + tok
     try:
         data = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60).read()
-        return data if binary else data.decode("utf-8", "replace")
+        return data if binary else _text(data)
     except Exception:
         return b"" if binary else ""
 
@@ -484,7 +527,7 @@ def from_tap(name, every_rb=False):
             if (every_rb or _is_package_path(rel)) and budget.take(min(m.size, MAX_READ)):
                 f = tf.extractfile(m)
                 if f:
-                    out.append((f"{owner}/{repo}/{rel}", f.read(MAX_READ).decode("utf-8", "replace")))
+                    out.append((f"{owner}/{repo}/{rel}", _text(f.read(MAX_READ))))
     return out
 
 
@@ -541,7 +584,7 @@ def from_installed():
 def _read_text(path):
     """First MAX_READ bytes of a regular file (FIFOs, devices and symlinks inside a walk are skipped)."""
     with open(path, "rb") as fh:
-        return fh.read(MAX_READ).decode("utf-8", "replace")
+        return _text(fh.read(MAX_READ))
 
 
 def from_path(p, every_rb=False):
